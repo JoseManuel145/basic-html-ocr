@@ -314,9 +314,16 @@
           score: t.grid.reduce((sum, v, i) => sum + Math.abs(v / 9 - g.grid[i]), 0) / (GW * GH)
             + 0.3 * Math.abs(t.ratio - g.ratio),
         })).sort((a, b) => a.score - b.score);
-        out += scores[0].digit;
+        const score8 = scores.find((s) => s.digit === "8");
+        const score2 = scores.find((s) => s.digit === "2");
+        const match = score8.score <= 0.2 && score8.score <= score2.score + 0.03
+          ? score8
+          : score2.score <= 0.2 && score2.score < score8.score
+            ? score2
+            : scores[0];
+        out += match.digit;
         // El 8 es sintético: siempre se marca para revisión
-        if (scores[0].digit === "8" || scores[0].score > 0.2 || scores[1].score - scores[0].score < 0.03) doubt = true;
+        if (match.digit === "8" || match.score > 0.2 || scores[1].score - scores[0].score < 0.03) doubt = true;
       }
       return !out || doubt ? out + "?" : out;
     }
