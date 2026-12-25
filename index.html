@@ -57,6 +57,10 @@
     <button type="button" id="btnClear">Limpiar</button>
   </p>
 
+  <footer>
+    <p>Hecho por JoseManuel145 · <a href="https://github.com/JoseManuel145/basic-html-ocr">Ver repositorio en GitHub</a></p>
+  </footer>
+
   <canvas id="canvas" hidden></canvas>
 
   <script>
@@ -208,14 +212,12 @@
     }
 
     // Recorte + binarización (texto negro sobre blanco) para Stats de juego
-    function cropAndBinarize(bmp, xStartPct, xEndPct, yStartPct, yEndPct, threshold) {
+    function cropAndBinarize(bmp, xStartPct, xEndPct, yStartPct, yEndPct, threshold, scale = 3) {
       const sx = Math.floor(bmp.width * xStartPct);
       const sy = Math.floor(bmp.height * yStartPct);
       const sw = Math.floor(bmp.width * (xEndPct - xStartPct));
       const sh = Math.floor(bmp.height * (yEndPct - yStartPct));
 
-      // Escalar para mejorar lectura de números pequeños
-      const scale = 3;
       const c = document.createElement("canvas");
       c.width = sw * scale;
       c.height = sh * scale;
@@ -270,20 +272,70 @@
 
     async function extractGameStats(blob, worker) {
       const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
-      const { threshold, topCut, bottomCut, rois } = STATS_CONFIG;
-      const rows = 8;
-      const usableHeight = bottomCut - topCut;
-      const rowHeight = usableHeight / rows;
+      const { threshold } = STATS_CONFIG;
+
+      $("status").textContent = "Localizando columnas JUGADOR y MUERTES...";
+      const headerCanvas = cropAndBinarize(bmp, 0, 1, 0, 0.40, threshold, 2);
+      await worker.setParameters({
+        tessedit_pageseg_mode: "11",
+        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      });
+      const headerRes = await worker.recognize(headerCanvas);
+
+      const findHeader = (target) =>
+        headerRes.data.words.find((w) => {
+          const t = w.text.toUpperCase().replace(/[^A-Z]/g, "");
+          return levenshtein(t, target) <= 2 && t.length >= target.length - 2;
+        });
+
+      const hJugador = findHeader("JUGADOR");
+      const hPuntos = findHeader("PUNTOS");
+      const hBajas = findHeader("BAJAS");
+      const hMuertes = findHeader("MUERTES");
+
+      if (!hJugador || !hMuertes) {
+        throw new Error("No se detectaron los encabezados JUGADOR / MUERTES.");
+      }
+
+      const cw = headerCanvas.width;
+      const ch = headerCanvas.height;
+      const toXPct = (px) => px / cw;
+      const toYPct = (py) => (py / ch) * 0.40;
+
+      const headerBottomY = Math.max(toYPct(hJugador.bbox.y1), toYPct(hMuertes.bbox.y1));
+      const startY = headerBottomY + 0.015;
+
+      const xJugador0 = Math.max(0, toXPct(hJugador.bbox.x0) - 0.015);
+      const xPuntos0 = hPuntos ? toXPct(hPuntos.bbox.x0) - 0.02 : toXPct(hJugador.bbox.x1) + 0.15;
+      const xBajas0 = hBajas ? toXPct(hBajas.bbox.x0) - 0.02 : (xPuntos0 + toXPct(hMuertes.bbox.x0)) / 2;
+      const xMuertes0 = toXPct(hMuertes.bbox.x0) - 0.02;
+      const xMuertes1 = Math.min(1, toXPct(hMuertes.bbox.x1) + 0.025);
+
+      const cols = {
+        jugador: [xJugador0, xPuntos0],
+        puntos: [xPuntos0, xBajas0],
+        bajas: [xBajas0, xMuertes0],
+        muertes: [xMuertes0, xMuertes1],
+      };
+
+      const endY = headerBottomY > 0.18 ? 0.87 : 0.99;
 
       $("status").textContent = "Extrayendo jugadores...";
-      const [jx0, jx1] = rois.jugador;
-      const jCrop = cropAndBinarize(bmp, jx0, jx1, topCut, bottomCut, threshold);
+      const jCrop = cropAndBinarize(bmp, cols.jugador[0], cols.jugador[1], startY, endY, threshold, 2);
       await worker.setParameters({
         tessedit_pageseg_mode: "6",
         tessedit_char_whitelist: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ",
       });
       const jData = await worker.recognize(jCrop);
-      const jugadores = splitLines(jData.data.text);
+
+      const validRows = jData.data.lines
+        .map((l) => ({
+          text: matchPlayerName(l.text),
+          y0: startY + (l.bbox.y0 / jCrop.height) * (endY - startY),
+          y1: startY + (l.bbox.y1 / jCrop.height) * (endY - startY),
+        }))
+        .filter((r) => r.text.length >= 3)
+        .slice(0, 8);
 
       await worker.setParameters({
         tessedit_pageseg_mode: "7",
@@ -291,24 +343,33 @@
       });
 
       const numCols = ["puntos", "bajas", "muertes"];
-      const lines = ["JUGADOR\tPUNTOS\tBAJAS\tMUERTES"];
-      for (let r = 0; r < rows; r++) {
-        $("status").textContent = `Extrayendo fila ${r + 1}/${rows}...`;
-        const y0 = topCut + r * rowHeight;
-        const y1 = y0 + rowHeight;
-        const nombre = matchPlayerName(jugadores[r] || "");
+      const output = ["JUGADOR\tPUNTOS\tBAJAS\tMUERTES"];
+
+      for (let i = 0; i < validRows.length; i++) {
+        $("status").textContent = `Extrayendo fila ${i + 1}/${validRows.length}...`;
+        const row = validRows[i];
+        const padY = 0.008;
         const vals = [];
 
         for (const col of numCols) {
-          const [x0, x1] = rois[col];
-          const cellCrop = cropAndBinarize(bmp, x0, x1, y0, y1, threshold);
-          const { data } = await worker.recognize(cellCrop);
+          const [x0, x1] = cols[col];
+          const cell = cropAndBinarize(
+            bmp,
+            x0,
+            x1,
+            Math.max(startY, row.y0 - padY),
+            Math.min(endY, row.y1 + padY),
+            threshold,
+            3
+          );
+          const { data } = await worker.recognize(cell);
           vals.push((data.text || "").replace(/\D/g, ""));
         }
 
-        lines.push(`${nombre}\t${vals[0]}\t${vals[1]}\t${vals[2]}`);
+        output.push(`${row.text}\t${vals[0]}\t${vals[1]}\t${vals[2]}`);
       }
-      return lines.join("\n");
+
+      return output.join("\n");
     }
 
     function cleanText(text) {
