@@ -43,6 +43,7 @@
         <option value="6">Un solo bloque</option>
         <option value="4">Una columna de tamaños variables</option>
         <option value="11">Texto suelto (carteles, etiquetas)</option>
+        <option value="stats">Stats juego (TSV)</option>
       </select>
     </label>
     <button type="button" id="btnOcr" disabled>Extraer texto</button>
@@ -62,6 +63,33 @@
     const $ = (id) => document.getElementById(id);
     const video = $("video"), canvas = $("canvas"), preview = $("preview");
     let currentBlob = null, stream = null;
+
+    // --- Configuración para modo "Stats juego" ---
+    const STATS_CONFIG = {
+      threshold: 175, // Brillo mínimo (0-255) para aislar texto blanco/amarillo
+      topCut: 0.08,   // Ignora encabezado superior (8% del alto)
+      bottomCut: 1.0, // Hasta el final de la imagen
+      rois: {
+        // Porcentajes [inicio, fin] sobre el ancho de la imagen (excluye # y Nvl.)
+        jugador: [0.14, 0.45],
+        puntos:  [0.54, 0.70],
+        bajas:   [0.70, 0.84],
+        muertes: [0.84, 0.99],
+      },
+      // En capturas recortadas sin columnas #/Nvl. (ej. width/height < 1.7),
+      // puedes ajustar jugador a [0.0, 0.38] si es necesario.
+      knownPlayers: [
+        "crank",
+        "Snake Predator",
+        "Vicenzo Caesar",
+        "Vulcan Dynamite",
+        "Mike Hunter",
+        "Raptor Blaze",
+        "Rocket Crush",
+        "Masked Viper",
+        "Whiplash"
+      ]
+    };
 
     function setImage(blob) {
       currentBlob = blob;
@@ -149,8 +177,7 @@
 
     $("btnClose").addEventListener("click", stopCamera);
 
-    // Preprocesado: corrige orientación EXIF, amplía imágenes chicas,
-    // pasa a gris y estira el contraste
+    // Preprocesado estándar
     async function preprocess(blob) {
       const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
       let scale = 1;
@@ -180,6 +207,109 @@
       return c;
     }
 
+    // Recorte + binarización (texto negro sobre blanco) para Stats de juego
+    function cropAndBinarize(bmp, xStartPct, xEndPct, yStartPct, yEndPct, threshold) {
+      const sx = Math.floor(bmp.width * xStartPct);
+      const sy = Math.floor(bmp.height * yStartPct);
+      const sw = Math.floor(bmp.width * (xEndPct - xStartPct));
+      const sh = Math.floor(bmp.height * (yEndPct - yStartPct));
+
+      // Escalar para mejorar lectura de números pequeños
+      const scale = 2;
+      const c = document.createElement("canvas");
+      c.width = sw * scale;
+      c.height = sh * scale;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, c.width, c.height);
+
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      const d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        // Brillo máximo para capturar tanto blanco como amarillo brillante
+        const val = Math.max(r, g, b);
+        // Invertido: texto negro (0) sobre fondo blanco (255) para Tesseract
+        const out = val >= threshold ? 0 : 255;
+        d[i] = d[i + 1] = d[i + 2] = out;
+      }
+      ctx.putImageData(img, 0, 0);
+      return c;
+    }
+
+    function levenshtein(a, b) {
+      const dp = Array.from({ length: a.length + 1 }, () => []);
+      for (let i = 0; i <= a.length; i++) dp[i][0] = i;
+      for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+      for (let i = 1; i <= a.length; i++) {
+        for (let j = 1; j <= b.length; j++) {
+          const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+          dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+        }
+      }
+      return dp[a.length][b.length];
+    }
+
+    function matchPlayerName(raw) {
+      const cleaned = raw.trim().replace(/[^a-zA-Z0-9\s]/g, "").trim();
+      if (!cleaned) return "";
+      let best = cleaned, bestDist = Infinity;
+      for (const known of STATS_CONFIG.knownPlayers) {
+        const dist = levenshtein(cleaned.toLowerCase(), known.toLowerCase());
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = known;
+        }
+      }
+      // Si la distancia es <= 35% de la longitud, corrige al nombre conocido
+      return bestDist <= Math.ceil(best.length * 0.35) ? best : cleaned;
+    }
+
+    function splitLines(text) {
+      return text.split("\n").map((l) => l.trim()).filter(Boolean);
+    }
+
+    async function extractGameStats(blob, worker) {
+      const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      const { threshold, topCut, bottomCut, rois } = STATS_CONFIG;
+
+      const cols = ["jugador", "puntos", "bajas", "muertes"];
+      const results = {};
+
+      for (const col of cols) {
+        $("status").textContent = `Extrayendo columna: ${col}...`;
+        const [x0, x1] = rois[col];
+        const crop = cropAndBinarize(bmp, x0, x1, topCut, bottomCut, threshold);
+
+        const isNumeric = col !== "jugador";
+        await worker.setParameters({
+          tessedit_pageseg_mode: "6",
+          tessedit_char_whitelist: isNumeric
+            ? "0123456789"
+            : "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ",
+        });
+
+        const { data } = await worker.recognize(crop);
+        results[col] = splitLines(data.text);
+      }
+
+      const rowCount = Math.max(
+        results.jugador.length,
+        results.puntos.length,
+        results.bajas.length,
+        results.muertes.length
+      );
+
+      const lines = ["JUGADOR\tPUNTOS\tBAJAS\tMUERTES"];
+      for (let i = 0; i < rowCount; i++) {
+        const j = matchPlayerName(results.jugador[i] || "");
+        const p = (results.puntos[i] || "").replace(/\D/g, "");
+        const b = (results.bajas[i] || "").replace(/\D/g, "");
+        const m = (results.muertes[i] || "").replace(/\D/g, "");
+        if (j || p || b || m) lines.push(`${j}\t${p}\t${b}\t${m}`);
+      }
+      return lines.join("\n");
+    }
+
     function cleanText(text) {
       const lines = text.split("\n").map((l) => l.trimEnd());
       return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -190,23 +320,33 @@
       $("btnOcr").disabled = true;
       $("status").textContent = "Preparando imagen...";
       let worker;
+      const mode = $("psm").value;
+
       try {
-        const input = await preprocess(currentBlob);
-        worker = await Tesseract.createWorker($("lang").value, 1, {
+        const lang = mode === "stats" ? "eng" : $("lang").value;
+        worker = await Tesseract.createWorker(lang, 1, {
           logger: (m) => {
-            if (m.status === "recognizing text") {
+            if (m.status === "recognizing text" && mode !== "stats") {
               $("status").textContent = "Leyendo texto: " + Math.round(m.progress * 100) + "%";
-            } else {
-              $("status").textContent = "Cargando motor y idioma...";
+            } else if (mode !== "stats") {
+              $("status").textContent = "Cargando motor e idioma...";
             }
           },
         });
-        await worker.setParameters({
-          tessedit_pageseg_mode: $("psm").value,
-          preserve_interword_spaces: "1",
-        });
-        const { data } = await worker.recognize(input);
-        const text = cleanText(data.text);
+
+        let text = "";
+        if (mode === "stats") {
+          text = await extractGameStats(currentBlob, worker);
+        } else {
+          const input = await preprocess(currentBlob);
+          await worker.setParameters({
+            tessedit_pageseg_mode: mode,
+            preserve_interword_spaces: "1",
+          });
+          const { data } = await worker.recognize(input);
+          text = cleanText(data.text);
+        }
+
         $("output").value = text;
         $("status").textContent = text ? "Listo." : "No se detectó texto.";
       } catch (err) {
