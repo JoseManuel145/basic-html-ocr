@@ -387,21 +387,33 @@
       const lines = jData.data.lines.map((l) => ({
         name: matchPlayerName(l.text),
         c: startY + ((l.bbox.y0 + l.bbox.y1) / 2 / jCrop.height) * (endY - startY),
+        y0: startY + (l.bbox.y0 / jCrop.height) * (endY - startY),
+        y1: startY + (l.bbox.y1 / jCrop.height) * (endY - startY),
       }));
       const known = lines.filter((l) => STATS_CONFIG.knownPlayers.includes(l.name));
-      if (known.length < 2) throw new Error("No se pudieron ubicar las filas.");
-      const diffs = known.slice(1).map((l, i) => l.c - known[i].c);
-      const base = Math.min(...diffs);
-      const steps = diffs.map((d) => d / Math.round(d / base)).sort((a, b) => a - b);
-      const pitch = steps[Math.floor(steps.length / 2)];
-      let first = known[0].c;
-      while (first - pitch > headerBottomY + 0.2 * pitch) first -= pitch;
+      let validRows;
+      if (known.length >= 2) {
+        const diffs = known.slice(1).map((l, i) => l.c - known[i].c);
+        const base = Math.min(...diffs);
+        const steps = diffs.map((d) => d / Math.round(d / base)).sort((a, b) => a - b);
+        const pitch = steps[Math.floor(steps.length / 2)];
+        let first = known[0].c;
+        while (first - pitch > headerBottomY + 0.2 * pitch) first -= pitch;
 
-      const validRows = Array.from({ length: 8 }, (_, i) => {
-        const c = first + i * pitch;
-        const hit = lines.find((l) => Math.abs(l.c - c) < 0.4 * pitch);
-        return { text: hit?.name || "?", y0: c - 0.35 * pitch, y1: Math.min(1, c + 0.35 * pitch) };
-      });
+        validRows = Array.from({ length: 8 }, (_, i) => {
+          const c = first + i * pitch;
+          const hit = lines.find((l) => Math.abs(l.c - c) < 0.4 * pitch);
+          return { text: hit?.name || "?", y0: c - 0.35 * pitch, y1: Math.min(1, c + 0.35 * pitch) };
+        });
+      } else {
+        validRows = lines
+          .filter((line) => line.name.length >= 3)
+          .slice(0, 8)
+          .map((line) => ({ text: line.name, y0: line.y0, y1: line.y1 }));
+        if (!validRows.length) {
+          throw new Error("No se detectaron nombres de jugador en la columna.");
+        }
+      }
 
       const numCols = ["puntos", "bajas", "muertes"];
       const output = ["JUGADOR\tPUNTOS\tBAJAS\tMUERTES"];
