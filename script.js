@@ -179,7 +179,7 @@ const DIGIT_TEMPLATES = [
   {"digit":"6","ratio":0.76,"grid":[0,0,1,7,7,0,0,0,0,0,5,9,6,0,0,0,0,1,8,9,2,0,0,0,0,5,9,7,0,0,0,0,1,8,9,8,3,3,1,0,5,9,9,9,9,9,8,2,8,9,8,6,6,8,9,6,9,8,1,0,0,2,9,8,9,7,0,0,0,0,8,9,9,8,2,0,0,2,9,8,8,9,8,7,7,8,9,6,2,8,9,9,9,9,8,2]},
   {"digit":"7","ratio":0.69,"grid":[3,9,9,9,8,8,8,6,2,7,8,8,9,9,9,7,0,0,1,0,6,9,9,4,0,0,0,0,7,9,7,1,0,0,0,3,9,9,2,0,0,0,1,8,9,6,0,0,0,0,4,9,8,2,0,0,0,0,8,9,5,0,0,0,0,6,9,8,1,0,0,0,2,9,9,4,0,0,0,0,6,9,7,1,0,0,0,0,8,9,3,0,0,0,0,0]},
   {"digit":"9","ratio":0.739,"grid":[3,8,9,9,9,9,8,2,8,9,8,6,7,8,9,7,9,8,1,0,0,1,8,9,9,6,0,0,0,0,7,9,9,9,4,2,2,4,8,8,7,9,9,9,9,9,9,6,1,6,7,7,9,9,9,3,0,0,0,0,5,9,7,0,0,0,0,0,8,9,3,0,0,0,0,3,9,7,0,0,0,0,1,8,9,4,0,0,0,0,2,9,6,1,0,0]},
-  {"digit":"8","ratio":0.76,"grid":[3,8,9,9,9,9,8,2,8,9,8,9,7,8,9,7,9,8,8,9,2,1,8,9,9,6,9,7,0,0,7,9,9,9,9,8,3,4,8,8,7,9,9,9,9,9,9,6,8,9,8,7,9,9,9,6,9,8,1,0,5,9,9,8,9,7,0,0,8,9,8,9,9,8,2,3,9,7,9,8,8,9,8,8,9,8,9,6,2,8,9,9,9,9,8,2]}
+  {"digit":"8","ratio":0.723,"grid":[2,8,9,9,9,9,8,3,8,9,8,6,6,8,9,8,9,7,0,0,0,0,7,9,9,5,0,0,0,0,4,9,9,8,2,0,0,2,7,9,9,9,9,8,8,9,9,8,9,9,7,5,5,7,9,8,9,7,0,0,0,0,7,9,9,5,0,0,0,0,4,9,9,7,0,0,0,0,6,9,8,9,7,6,6,8,9,8,2,8,9,9,9,9,8,3]}
 ];
 
 function segmentDigits(bmp, [x0, x1], row) {
@@ -223,16 +223,9 @@ function readCell(bmp, col, row) {
       score: t.grid.reduce((sum, v, i) => sum + Math.abs(v / 9 - g.grid[i]), 0) / (GW * GH)
         + 0.3 * Math.abs(t.ratio - g.ratio),
     })).sort((a, b) => a.score - b.score);
-    const score8 = scores.find((s) => s.digit === "8");
-    const score2 = scores.find((s) => s.digit === "2");
-    const match = score8.score <= 0.2 && score8.score <= score2.score + 0.03
-      ? score8
-      : score2.score <= 0.2 && score2.score < score8.score
-        ? score2
-        : scores[0];
+    const [match, second] = scores;
     out += match.digit;
-    // El 8 es sintético: siempre se marca para revisión
-    if (match.digit === "8" || match.score > 0.2 || scores[1].score - scores[0].score < 0.03) doubt = true;
+    if (match.score > 0.2 || second.score - match.score < 0.03) doubt = true;
   }
   return !out || doubt ? out + "?" : out;
 }
@@ -311,11 +304,15 @@ async function extractGameStats(blob, worker) {
   const numCols = ["puntos", "bajas", "muertes"];
   const output = ["JUGADOR\tPUNTOS\tBAJAS\tMUERTES"];
 
+  await worker.setParameters({ tessedit_pageseg_mode: "7" });
   for (let i = 0; i < rows.length; i++) {
     $("status").textContent = `Extrayendo fila ${i + 1}/${rows.length}...`;
     const row = rows[i];
     const vals = [];
     const padY = (row.y1 - row.y0) * 0.25;
+    const nameCrop = cropAndBinarize(bmp, cols.jugador[0], cols.jugador[1],
+      Math.max(startY, row.y0 - padY), Math.min(endY, row.y1 + padY), 150, 3);
+    const name = (await worker.recognize(nameCrop)).data.text.trim() || row.text;
     for (const col of numCols) {
       vals.push(readCell(bmp, cols[col], {
         y0: Math.max(startY, row.y0 - padY),
@@ -323,7 +320,7 @@ async function extractGameStats(blob, worker) {
       }));
     }
 
-    output.push(`${row.text}\t${vals[0]}\t${vals[1]}\t${vals[2]}`);
+    output.push(`${name}\t${vals[0]}\t${vals[1]}\t${vals[2]}`);
   }
 
   return output.join("\n");
