@@ -332,7 +332,7 @@
       const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
       const { threshold } = STATS_CONFIG;
 
-      $("status").textContent = "Localizando columnas JUGADOR y MUERTES...";
+      $("status").textContent = "Localizando encabezados de estadísticas...";
       const headerCanvas = cropAndBinarize(bmp, 0, 1, 0, 0.40, threshold, 2);
       await worker.setParameters({
         tessedit_pageseg_mode: "11",
@@ -340,19 +340,21 @@
       });
       const headerRes = await worker.recognize(headerCanvas);
 
-      const findHeader = (target) =>
+      const findHeader = (...targets) =>
         headerRes.data.words.find((w) => {
           const t = w.text.toUpperCase().replace(/[^A-Z]/g, "");
-          return levenshtein(t, target) <= 2 && t.length >= target.length - 2;
+          return targets.some((target) =>
+            levenshtein(t, target) <= 2 && t.length >= target.length - 2
+          );
         });
 
-      const hJugador = findHeader("JUGADOR");
-      const hPuntos = findHeader("PUNTOS");
-      const hBajas = findHeader("BAJAS");
-      const hMuertes = findHeader("MUERTES");
+      const hJugador = findHeader("JUGADOR", "PLAYER");
+      const hPuntos = findHeader("PUNTOS", "SCORE");
+      const hBajas = findHeader("BAJAS", "KILLS");
+      const hMuertes = findHeader("MUERTES", "DEATHS");
 
       if (!hJugador || !hPuntos || !hBajas || !hMuertes) {
-        throw new Error("No se detectaron los cuatro encabezados.");
+        throw new Error("No se detectaron los encabezados de jugador, puntos, bajas y muertes (PLAYER, SCORE, KILLS, DEATHS).");
       }
 
       const cw = headerCanvas.width;
